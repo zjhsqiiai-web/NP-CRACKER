@@ -1,23 +1,21 @@
 import asyncio
 import json
-import time
+import os
 import random
-import websockets
+import sys
+import time
 from urllib.parse import quote
 
-# From your spy dump (can use any username/jobId pair)
-USERNAME = "forbidoxcomeback"
-JOB_ID   = "640bf764-acfe-4a71-813b-beb7cfbc592e"
-DISPLAY  = "FORB1D"
+import websockets
 
-# The script picks server1 or server2 based on 12-hour windows
-A = "wss://server1.vpacc1122.workers.dev/ws"
-B = "wss://server2-dot.guys30341.workers.dev/ws"
+# ===== CONFIG (edit here OR set Railway Variables) =====
+USERNAME = os.environ.get("NP_USERNAME", "forbidoxcomeback")
+JOB_ID   = os.environ.get("NP_JOB_ID", "640bf764-acfe-4a71-813b-beb7cfbc592e")
+DISPLAY  = os.environ.get("NP_DISPLAY", "FORB1D")
+INTERVAL = float(os.environ.get("NP_INTERVAL", "2.0"))  # seconds between sends
 
-def get_ws_url(username=USERNAME, job_id=JOB_ID):
-    base = A if int(time.time() // 43200) % 2 == 0 else B
-    # Worker expects query params; hyphens encoded or plain both work
-    return f"{base}?username={quote(username)}&jobId={quote(job_id)}"
+SERVER_A = "wss://server1.vpacc1122.workers.dev/ws"
+SERVER_B = "wss://server2-dot.guys30341.workers.dev/ws"
 
 MESSAGES = [
     "forbid",
@@ -27,46 +25,113 @@ MESSAGES = [
     "FORBID FORBID FORBID",
     "forbid forbid forbid",
 ]
+# ======================================================
 
-async def main():
+HEADERS = {"User-Agent": "Roblox/WinInet"}
+
+
+def current_window() -> int:
+    return int(time.time() // 43200)
+
+
+def get_ws_url() -> str:
+    base = SERVER_A if current_window() % 2 == 0 else SERVER_B
+    return f"{base}?username={quote(USERNAME)}&jobId={quote(JOB_ID, safe='')}"
+
+
+async def connect_ws(url: str):
+    # Compatible with websockets v12–v14+
+    try:
+        return await websockets.connect(
+            url,
+            additional_headers=HEADERS,
+            ping_interval=20,
+            ping_timeout=20,
+            close_timeout=5,
+            max_size=2**20,
+        )
+    except TypeError:
+        return await websockets.connect(
+            url,
+            extra_headers=HEADERS,
+            ping_interval=20,
+            ping_timeout=20,
+            close_timeout=5,
+            max_size=2**20,
+        )
+
+
+async def reader(ws):
+    try:
+        async for raw in ws:
+            text = raw if isinstance(raw, str) else raw.decode("utf-8", "ignore")
+            print(f"[<] {text[:200]}", flush=True)
+    except Exception as e:
+        print(f"[reader] closed: {e}", flush=True)
+
+
+async def session_loop():
     url = get_ws_url()
-    print(f"[*] Connecting to: {url}")
+    print(f"[*] Connecting: {url}", flush=True)
+    ws = await connect_ws(url)
+    print("[+] Connected!", flush=True)
 
-    async with websockets.connect(
-        url,
-        additional_headers={"User-Agent": "Roblox/WinInet"}
-    ) as ws:
-        print("[+] Connected to NP WebSocket!")
+    start_window = current_window()
+    read_task = asyncio.create_task(reader(ws))
 
-        # Listener for incoming messages
-        async def reader():
-            try:
-                async for msg in ws:
-                    print(f"[<] {msg[:200]}")
-            except websockets.ConnectionClosed:
-                print("[-] WS closed")
-
-        reader_task = asyncio.create_task(reader())
-
-        # Spam loop
-        i = 0
+    idx = 0
+    try:
         while True:
-            i += 1
-            text = MESSAGES[(i - 1) % len(MESSAGES)]
-            payload = json.dumps({
-                "message": text,
-                "type": "send",
-                "jobId": JOB_ID,
-                "recipient": "",
-                "displayName": DISPLAY
-            }, separators=(",", ":"))
+            # Auto-switch server every 12h window
+            if current_window() != start_window:
+                print("[*] 12h rotation — reconnecting to new server", flush=True)
+                break
+
+            idx += 1
+            msg = MESSAGES[(idx - 1) % len(MESSAGES)]
+            payload = json.dumps(
+                {
+                    "message": msg,
+                    "type": "send",
+                    "jobId": JOB_ID,
+                    "recipient": "",
+                    "displayName": DISPLAY,
+                },
+                separators=(",", ":"),
+            )
 
             await ws.send(payload)
-            print(f"[>] Sent #{i}: {text}")
-            await asyncio.sleep(2.5)  # Keep under Roblox chat rate limits
+            print(f"[>] #{idx} {msg} ({len(payload)}B)", flush=True)
+
+            # Slight jitter so it looks less robotic / avoids exact sync
+            await asyncio.sleep(INTERVAL + random.uniform(0, 0.25))
+    finally:
+        read_task.cancel()
+        try:
+            await ws.close()
+        except Exception:
+            pass
+
+
+async def main():
+    backoff = 1.0
+    while True:
+        try:
+            await session_loop()
+            backoff = 1.0  # reset on clean rotation
+        except asyncio.CancelledError:
+            print("[*] Shutdown requested", flush=True)
+            break
+        except Exception as e:
+            print(f"[!] Error: {type(e).__name__}: {e}", flush=True)
+            print(f"[*] Reconnecting in {backoff:.1f}s...", flush=True)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 5.0)
+
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        print("\n[*] Stopped.")
+        print("\n[*] Stopped by user.", flush=True)
+        sys.exit(0)
