@@ -13,10 +13,9 @@ import aiohttp
 # ===== CONFIG =====
 MSG_INTERVAL   = float(os.environ.get("NP_MSG_INTERVAL", "0.2"))
 CONN_LIFETIME  = float(os.environ.get("NP_CONN_LIFETIME", "55"))
-CONN_COOLDOWN  = float(os.environ.get("NP_CONN_COOLDOWN", "4.0"))
+CONN_COOLDOWN  = float(os.environ.get("NP_CONN_COOLDOWN", "3.0"))
 CONNECTIONS    = int(os.environ.get("NP_CONNECTIONS", "2"))
-MAX_BYTES      = int(os.environ.get("NP_MAX_BYTES", "160"))   # safe ceiling
-CUSTOM_MESSAGE = os.environ.get("NP_MESSAGE", "")
+PROBE_SECONDS  = float(os.environ.get("NP_PROBE_SECONDS", "12"))
 
 SERVERS = [
     "wss://server1.vpacc1122.workers.dev/ws",
@@ -24,8 +23,8 @@ SERVERS = [
 ]
 HEADERS = {"User-Agent": "Roblox/WinInet"}
 
-# ===== 5x3 ASCII block font (1 byte per char) =====
-FONT = {
+# ===== BLOCK FONTS =====
+FONT5 = {
     "F": ["###", "#..", "###", "#..", "#.."],
     "O": ["###", "#.#", "#.#", "#.#", "###"],
     "R": ["###", "#.#", "###", "#.#", "#.#"],
@@ -33,31 +32,58 @@ FONT = {
     "1": [".#.", "##.", ".#.", ".#.", "###"],
     "D": ["###", "#.#", "#.#", "#.#", "###"],
 }
+FONT3 = {
+    "F": ["###", "#..", "#.."],
+    "O": ["###", "#.#", "###"],
+    "R": ["###", "#.#", "##."],
+    "B": ["###", "#.#", "###"],
+    "1": [".#.", "##.", ".#."],
+    "D": ["###", "#.#", "###"],
+}
 
-def build_block(word="FORB1D"):
-    lines = [""] * 5
+def build_block(word, font, rows):
+    lines = [""] * rows
     for ch in word:
-        row = FONT.get(ch, ["..."] * 5)
-        for i in range(5):
-            lines[i] += row[i]
+        r = font.get(ch, ["..."] * rows)
+        for i in range(rows):
+            lines[i] += r[i]
     return "\n".join(lines)
 
-def build_message(max_bytes=MAX_BYTES):
-    if CUSTOM_MESSAGE:
-        return CUSTOM_MESSAGE
-    block = build_block("FORB1D")
-    result = block + "\n"
-    line = "DISCORD: forbidking"
-    count = 0
-    while len(result) + len(line) <= max_bytes:
-        result += line + "\n"
-        count += 1
-    result = result.rstrip("\n")
-    print(f"[*] built message: {len(result)} bytes, {result.count(chr(10))+1} lines, "
-          f"{count} DISCORD lines", flush=True)
-    return result
+BLOCK5 = build_block("FORB1D", FONT5, 5)
+BLOCK3 = build_block("FORB1D", FONT3, 3)
+EMOJI_LINE = "🟥FORB1D" * 4
+EMOJI_BLOCK3 = "\n".join([EMOJI_LINE] * 3)
 
-MESSAGE = build_message()
+def lines_msg(*parts):
+    return "\n".join(parts)
+
+# ===== CANDIDATES (probed in order until one echoes) =====
+CANDIDATES = [
+    ("block3+discord1",     lines_msg(BLOCK3, "DISCORD: forbidking")),
+    ("block3+leet1",        lines_msg(BLOCK3, "D1SCORD: forbidking")),
+    ("block3+leet0_1",      lines_msg(BLOCK3, "DISC0RD: forbidking")),
+    ("block3+spaced1",      lines_msg(BLOCK3, "D I S C O R D: forbidking")),
+    ("block3_only",         BLOCK3),
+    ("discord_only1",       "DISCORD: forbidking"),
+    ("leet_only1",          "D1SCORD: forbidking"),
+    ("leet0_only1",         "DISC0RD: forbidking"),
+    ("spaced_only1",        "D I S C O R D: forbidking"),
+    ("forbidking_only",     "forbidking"),
+    ("emoji3+discord1",     lines_msg(EMOJI_BLOCK3, "DISCORD: forbidking")),
+    ("emoji3+leet1",        lines_msg(EMOJI_BLOCK3, "D1SCORD: forbidking")),
+    ("emoji3_only",         EMOJI_BLOCK3),
+    ("block5_only",         BLOCK5),
+    ("block5+discord1",     lines_msg(BLOCK5, "DISCORD: forbidking")),
+    ("block5+leet1",        lines_msg(BLOCK5, "D1SCORD: forbidking")),
+    ("block5+discord3",     lines_msg(BLOCK5, "DISCORD: forbidking", "DISCORD: forbidking", "DISCORD: forbidking")),
+]
+
+# Filter out anything over 170 bytes (worker drops these)
+CANDIDATES = [c for c in CANDIDATES if len(c[1].encode("utf-8")) <= 170]
+
+# ===== global lock =====
+LOCKED_INDEX = None   # index into CANDIDATES once found
+NEXT_INDEX = 0
 
 # ===== random display names =====
 DISPLAY_POOL = [
@@ -72,7 +98,7 @@ def gen_display():
         base += str(random.randint(1, 999))
     return base
 
-# ===== random Roblox-style usernames =====
+# ===== random usernames =====
 _ADJ = ["dark","real","king","xd","itz","pro","ultra","shadow","crimson","frost",
         "neon","cyber","nova","wild","iron","lazy","toxic","silent","happy","dead",
         "cool","epic","mad","big","red","gold","evil","swift","vivid","rapid"]
@@ -97,8 +123,23 @@ def gen_username():
 
 STATS = {"sent": 0, "echoed": 0, "conn_ok": 0, "conn_fail": 0, "t0": time.time()}
 
+
 async def worker(session, worker_id, server):
+    global LOCKED_INDEX, NEXT_INDEX
+
     while True:
+        # pick candidate: locked one if found, else next in probe list
+        if LOCKED_INDEX is not None:
+            idx = LOCKED_INDEX
+            mode = "LOCKED"
+        else:
+            idx = NEXT_INDEX % len(CANDIDATES)
+            NEXT_INDEX += 1
+            mode = "PROBE"
+
+        name, msg = CANDIDATES[idx]
+        msg_bytes = len(msg.encode("utf-8"))
+
         username = gen_username()
         display  = gen_display()
         job_id   = str(uuid.uuid4())
@@ -106,16 +147,17 @@ async def worker(session, worker_id, server):
 
         echoes = 0
         sent = 0
-        debug_printed = False
 
         try:
             async with session.ws_connect(
                 url, headers=HEADERS, timeout=8, autoping=False, max_msg_size=1024 * 1024
             ) as ws:
                 STATS["conn_ok"] += 1
+                print(f"[w{worker_id}] {mode} #{idx} '{name}' "
+                      f"({msg_bytes}B, {msg.count(chr(10))+1}L)", flush=True)
 
                 async def reader():
-                    nonlocal echoes, debug_printed
+                    nonlocal echoes
                     try:
                         async for raw in ws:
                             if raw.type == aiohttp.WSMsgType.TEXT:
@@ -123,19 +165,17 @@ async def worker(session, worker_id, server):
                                 if '"type":"message"' in d and job_id in d:
                                     echoes += 1
                                     STATS["echoed"] += 1
-                                elif echoes == 0 and not debug_printed and '"type":"message"' in d:
-                                    debug_printed = True
-                                    print(f"[w{worker_id}] DEBUG recv: {d[:160]}", flush=True)
                     except Exception:
                         pass
 
                 rtask = asyncio.create_task(reader())
                 conn_start = time.time()
+                probe_end = conn_start + (PROBE_SECONDS if LOCKED_INDEX is None else CONN_LIFETIME)
 
-                while not ws.closed and (time.time() - conn_start) < CONN_LIFETIME:
+                while not ws.closed and time.time() < probe_end:
                     payload = json.dumps(
                         {
-                            "message": MESSAGE,
+                            "message": msg,
                             "type": "send",
                             "jobId": job_id,
                             "recipient": "",
@@ -152,15 +192,22 @@ async def worker(session, worker_id, server):
                         break
                     await asyncio.sleep(MSG_INTERVAL)
 
+                    # early success detection in probe mode
+                    if LOCKED_INDEX is None and echoes > 0 and sent >= 1:
+                        LOCKED_INDEX = idx
+                        print(f"[!!] LOCKED to #{idx} '{name}' ({msg_bytes}B, "
+                              f"{msg.count(chr(10))+1}L) — echoed {echoes} so far", flush=True)
+                        # extend to full lifetime
+                        probe_end = conn_start + CONN_LIFETIME
+
                 rtask.cancel()
                 try: await ws.close()
                 except Exception: pass
 
-                print(
-                    f"[w{worker_id}] display={display} sent={sent} echoes={echoes} "
-                    f"dur={time.time()-conn_start:.0f}s user={username[:18]}",
-                    flush=True,
-                )
+                print(f"[w{worker_id}] #{idx} '{name}' sent={sent} echoes={echoes} "
+                      f"dur={time.time()-conn_start:.0f}s", flush=True)
+
+                # if probe mode and zero echo, just move on (NEXT_INDEX already advanced)
 
         except Exception as e:
             STATS["conn_fail"] += 1
@@ -169,20 +216,25 @@ async def worker(session, worker_id, server):
 
         await asyncio.sleep(CONN_COOLDOWN)
 
+
 async def stats_loop():
     while True:
         await asyncio.sleep(5)
         el = time.time() - STATS["t0"]
+        locked = CANDIDATES[LOCKED_INDEX][0] if LOCKED_INDEX is not None else "probing..."
         print(
             f"[stats] sent={STATS['sent']} ({STATS['sent']/el*60:.0f}/min) "
             f"echoed={STATS['echoed']} ({STATS['echoed']/el*60:.0f}/min) "
-            f"conn_ok={STATS['conn_ok']} conn_fail={STATS['conn_fail']}",
+            f"conn_ok={STATS['conn_ok']} conn_fail={STATS['conn_fail']} | {locked}",
             flush=True,
         )
 
+
 async def main():
-    print(f"[*] message ({len(MESSAGE)} bytes):\n{MESSAGE}\n---", flush=True)
-    print(f"[*] interval={MSG_INTERVAL}s  connections={CONNECTIONS}  lifetime={CONN_LIFETIME}s", flush=True)
+    print(f"[*] {len(CANDIDATES)} candidates under 170 bytes:", flush=True)
+    for i, (name, msg) in enumerate(CANDIDATES):
+        print(f"    #{i:02d} {name:22s} {len(msg.encode('utf-8')):3d}B  {msg.count(chr(10))+1}L", flush=True)
+    print(f"[*] interval={MSG_INTERVAL}s connections={CONNECTIONS} probe={PROBE_SECONDS}s", flush=True)
 
     timeout = aiohttp.ClientTimeout(total=12, connect=6, sock_connect=6, sock_read=6)
     connector = aiohttp.TCPConnector(limit=0, force_close=True)
@@ -195,6 +247,7 @@ async def main():
             await asyncio.gather(*tasks)
         finally:
             stats.cancel()
+
 
 if __name__ == "__main__":
     try:
