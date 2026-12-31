@@ -11,11 +11,12 @@ from urllib.parse import quote
 import aiohttp
 
 # ===== CONFIG =====
-MSG_INTERVAL   = float(os.environ.get("NP_MSG_INTERVAL", "0.2"))
+MSG_INTERVAL   = float(os.environ.get("NP_MSG_INTERVAL", "0.25"))
 CONN_LIFETIME  = float(os.environ.get("NP_CONN_LIFETIME", "55"))
-CONN_COOLDOWN  = float(os.environ.get("NP_CONN_COOLDOWN", "3.0"))
-CONNECTIONS    = int(os.environ.get("NP_CONNECTIONS", "2"))
-PROBE_SECONDS  = float(os.environ.get("NP_PROBE_SECONDS", "12"))
+CONN_COOLDOWN  = float(os.environ.get("NP_CONN_COOLDOWN", "2.0"))
+CONNECTIONS    = int(os.environ.get("NP_CONNECTIONS", "4"))
+PROBE_SECONDS  = float(os.environ.get("NP_PROBE_SECONDS", "3"))
+FORCE_MESSAGE  = os.environ.get("NP_MESSAGE", "")
 
 SERVERS = [
     "wss://server1.vpacc1122.workers.dev/ws",
@@ -23,69 +24,45 @@ SERVERS = [
 ]
 HEADERS = {"User-Agent": "Roblox/WinInet"}
 
-# ===== BLOCK FONTS =====
-FONT5 = {
-    "F": ["###", "#..", "###", "#..", "#.."],
-    "O": ["###", "#.#", "#.#", "#.#", "###"],
-    "R": ["###", "#.#", "###", "#.#", "#.#"],
-    "B": ["###", "#.#", "###", "#.#", "###"],
-    "1": [".#.", "##.", ".#.", ".#.", "###"],
-    "D": ["###", "#.#", "#.#", "#.#", "###"],
-}
-FONT3 = {
-    "F": ["###", "#..", "#.."],
-    "O": ["###", "#.#", "###"],
-    "R": ["###", "#.#", "##."],
-    "B": ["###", "#.#", "###"],
-    "1": [".#.", "##.", ".#."],
-    "D": ["###", "#.#", "###"],
-}
+# ===== CANDIDATES (ordered by priority) =====
+CANDIDATES_RAW = [
+    # User's exact request + variants
+    ("1_plain",           "FORB1D\nDISCORD: forbidking"),
+    ("2_leet",            "FORB1D\nD1SCORD: forbidking"),
+    ("3_emoji",           "🟥FORB1D🟥\n🟥DISCORD: forbidking🟥"),
+    ("4_emoji_leet",      "🟥FORB1D🟥\n🟥D1SCORD: forbidking🟥"),
+    ("5_emoji_bang",      "🟥FORB1D🟥\n🟥D!SCORD: forbidking🟥"),
 
-def build_block(word, font, rows):
-    lines = [""] * rows
-    for ch in word:
-        r = font.get(ch, ["..."] * rows)
-        for i in range(rows):
-            lines[i] += r[i]
-    return "\n".join(lines)
+    # DISCORD word variants
+    ("6_case",            "FORB1D\nDiscord: forbidking"),
+    ("7_spaced",          "FORB1D\nD I S C O R D: forbidking"),
+    ("8_dash",            "FORB1D\nDISCORD - forbidking"),
+    ("9_pipe",            "FORB1D\nDISCORD | forbidking"),
+    ("10_nocolon",        "FORB1D\nDISCORD forbidking"),
 
-BLOCK5 = build_block("FORB1D", FONT5, 5)
-BLOCK3 = build_block("FORB1D", FONT3, 3)
-EMOJI_LINE = "🟥FORB1D" * 4
-EMOJI_BLOCK3 = "\n".join([EMOJI_LINE] * 3)
+    # No DISCORD
+    ("11_no_discord",     "FORB1D\nforbidking"),
+    ("12_emoji_nodisc",   "🟥FORB1D🟥\n🟥forbidking🟥"),
 
-def lines_msg(*parts):
-    return "\n".join(parts)
+    # Sanity checks
+    ("13_forb1d_alone",   "FORB1D"),
+    ("14_emoji_forb1d",   "🟥FORB1D🟥"),
+    ("15_discord_alone",  "DISCORD: forbidking"),
+    ("16_leet_alone",     "D1SCORD: forbidking"),
+    ("17_plain_alone",    "forbidking"),
 
-# ===== CANDIDATES (probed in order until one echoes) =====
-CANDIDATES = [
-    ("block3+discord1",     lines_msg(BLOCK3, "DISCORD: forbidking")),
-    ("block3+leet1",        lines_msg(BLOCK3, "D1SCORD: forbidking")),
-    ("block3+leet0_1",      lines_msg(BLOCK3, "DISC0RD: forbidking")),
-    ("block3+spaced1",      lines_msg(BLOCK3, "D I S C O R D: forbidking")),
-    ("block3_only",         BLOCK3),
-    ("discord_only1",       "DISCORD: forbidking"),
-    ("leet_only1",          "D1SCORD: forbidking"),
-    ("leet0_only1",         "DISC0RD: forbidking"),
-    ("spaced_only1",        "D I S C O R D: forbidking"),
-    ("forbidking_only",     "forbidking"),
-    ("emoji3+discord1",     lines_msg(EMOJI_BLOCK3, "DISCORD: forbidking")),
-    ("emoji3+leet1",        lines_msg(EMOJI_BLOCK3, "D1SCORD: forbidking")),
-    ("emoji3_only",         EMOJI_BLOCK3),
-    ("block5_only",         BLOCK5),
-    ("block5+discord1",     lines_msg(BLOCK5, "DISCORD: forbidking")),
-    ("block5+leet1",        lines_msg(BLOCK5, "D1SCORD: forbidking")),
-    ("block5+discord3",     lines_msg(BLOCK5, "DISCORD: forbidking", "DISCORD: forbidking", "DISCORD: forbidking")),
+    # Reference: safe pattern that worked before
+    ("18_safe_ref",       "\n".join(["🟥FORB1D" * 4] * 4)),
 ]
 
-# Filter out anything over 170 bytes (worker drops these)
-CANDIDATES = [c for c in CANDIDATES if len(c[1].encode("utf-8")) <= 170]
+CANDIDATES = [(n, m) for (n, m) in CANDIDATES_RAW if len(m.encode("utf-8")) <= 180]
 
-# ===== global lock =====
-LOCKED_INDEX = None   # index into CANDIDATES once found
+if FORCE_MESSAGE:
+    CANDIDATES = [("forced", FORCE_MESSAGE)]
+
+LOCKED_INDEX = None
 NEXT_INDEX = 0
 
-# ===== random display names =====
 DISPLAY_POOL = [
     "forbidking", "FORB1D", "ForbidKing", "forbid_king",
     "FORBID", "forbidking1", "forbidking2", "forbidking_",
@@ -98,7 +75,6 @@ def gen_display():
         base += str(random.randint(1, 999))
     return base
 
-# ===== random usernames =====
 _ADJ = ["dark","real","king","xd","itz","pro","ultra","shadow","crimson","frost",
         "neon","cyber","nova","wild","iron","lazy","toxic","silent","happy","dead",
         "cool","epic","mad","big","red","gold","evil","swift","vivid","rapid"]
@@ -128,7 +104,6 @@ async def worker(session, worker_id, server):
     global LOCKED_INDEX, NEXT_INDEX
 
     while True:
-        # pick candidate: locked one if found, else next in probe list
         if LOCKED_INDEX is not None:
             idx = LOCKED_INDEX
             mode = "LOCKED"
@@ -139,6 +114,7 @@ async def worker(session, worker_id, server):
 
         name, msg = CANDIDATES[idx]
         msg_bytes = len(msg.encode("utf-8"))
+        msg_lines = msg.count("\n") + 1
 
         username = gen_username()
         display  = gen_display()
@@ -153,8 +129,7 @@ async def worker(session, worker_id, server):
                 url, headers=HEADERS, timeout=8, autoping=False, max_msg_size=1024 * 1024
             ) as ws:
                 STATS["conn_ok"] += 1
-                print(f"[w{worker_id}] {mode} #{idx} '{name}' "
-                      f"({msg_bytes}B, {msg.count(chr(10))+1}L)", flush=True)
+                print(f"[w{worker_id}] {mode} #{idx} '{name}' ({msg_bytes}B, {msg_lines}L)", flush=True)
 
                 async def reader():
                     nonlocal echoes
@@ -192,27 +167,21 @@ async def worker(session, worker_id, server):
                         break
                     await asyncio.sleep(MSG_INTERVAL)
 
-                    # early success detection in probe mode
                     if LOCKED_INDEX is None and echoes > 0 and sent >= 1:
                         LOCKED_INDEX = idx
-                        print(f"[!!] LOCKED to #{idx} '{name}' ({msg_bytes}B, "
-                              f"{msg.count(chr(10))+1}L) — echoed {echoes} so far", flush=True)
-                        # extend to full lifetime
+                        print(f"[!!] LOCKED to #{idx} '{name}' ({msg_bytes}B, {msg_lines}L) — echoed {echoes}", flush=True)
                         probe_end = conn_start + CONN_LIFETIME
 
                 rtask.cancel()
                 try: await ws.close()
                 except Exception: pass
 
-                print(f"[w{worker_id}] #{idx} '{name}' sent={sent} echoes={echoes} "
-                      f"dur={time.time()-conn_start:.0f}s", flush=True)
-
-                # if probe mode and zero echo, just move on (NEXT_INDEX already advanced)
+                print(f"[w{worker_id}] #{idx} '{name}' sent={sent} echoes={echoes} dur={time.time()-conn_start:.0f}s", flush=True)
 
         except Exception as e:
             STATS["conn_fail"] += 1
             print(f"[w{worker_id}] fail: {type(e).__name__}: {str(e)[:80]}", flush=True)
-            await asyncio.sleep(3)
+            await asyncio.sleep(2)
 
         await asyncio.sleep(CONN_COOLDOWN)
 
@@ -221,7 +190,7 @@ async def stats_loop():
     while True:
         await asyncio.sleep(5)
         el = time.time() - STATS["t0"]
-        locked = CANDIDATES[LOCKED_INDEX][0] if LOCKED_INDEX is not None else "probing..."
+        locked = CANDIDATES[LOCKED_INDEX][0] if LOCKED_INDEX is not None else "probing"
         print(
             f"[stats] sent={STATS['sent']} ({STATS['sent']/el*60:.0f}/min) "
             f"echoed={STATS['echoed']} ({STATS['echoed']/el*60:.0f}/min) "
@@ -231,10 +200,10 @@ async def stats_loop():
 
 
 async def main():
-    print(f"[*] {len(CANDIDATES)} candidates under 170 bytes:", flush=True)
+    print(f"[*] {len(CANDIDATES)} candidates:", flush=True)
     for i, (name, msg) in enumerate(CANDIDATES):
-        print(f"    #{i:02d} {name:22s} {len(msg.encode('utf-8')):3d}B  {msg.count(chr(10))+1}L", flush=True)
-    print(f"[*] interval={MSG_INTERVAL}s connections={CONNECTIONS} probe={PROBE_SECONDS}s", flush=True)
+        print(f"    #{i:02d} {name:20s} {len(msg.encode('utf-8')):3d}B  {msg.count(chr(10))+1}L", flush=True)
+    print(f"[*] interval={MSG_INTERVAL}s  connections={CONNECTIONS}  probe={PROBE_SECONDS}s", flush=True)
 
     timeout = aiohttp.ClientTimeout(total=12, connect=6, sock_connect=6, sock_read=6)
     connector = aiohttp.TCPConnector(limit=0, force_close=True)
