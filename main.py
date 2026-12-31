@@ -11,14 +11,16 @@ from urllib.parse import quote
 import aiohttp
 
 # ===== CONFIG =====
-MESSAGE       = os.environ.get("NP_MESSAGE", "🟥🟥🟥 FORB1D 🟥🟥🟥")
-CYCLE_SECONDS = float(os.environ.get("NP_CYCLE", "4.0"))   # ~15/min steady
-HOLD_MS       = float(os.environ.get("NP_HOLD", "400"))    # wait for echo before close
-ECHO_TIMEOUT  = float(os.environ.get("NP_ECHO_TIMEOUT", "1.5"))
+CUSTOM_MESSAGE = os.environ.get("NP_MESSAGE", "")
+LINES          = int(os.environ.get("NP_LINES", "5"))          # rows in the wall
+REPEAT         = int(os.environ.get("NP_REPEAT", "4"))         # unit repeats per row
+MSG_INTERVAL   = float(os.environ.get("NP_MSG_INTERVAL", "0.7"))   # seconds between sends on one conn
+CONN_LIFETIME  = float(os.environ.get("NP_CONN_LIFETIME", "55"))   # how long to keep conn open
+CONN_COOLDOWN  = float(os.environ.get("NP_CONN_COOLDOWN", "4.0"))  # gap before next new conn
 
-SERVER_PRIMARY   = "wss://server1.vpacc1122.workers.dev/ws"
-SERVER_FALLBACK  = "wss://server2-dot.guys30341.workers.dev/ws"
-HEADERS          = {"User-Agent": "Roblox/WinInet"}
+SERVER_PRIMARY  = "wss://server1.vpacc1122.workers.dev/ws"
+SERVER_FALLBACK = "wss://server2-dot.guys30341.workers.dev/ws"
+HEADERS = {"User-Agent": "Roblox/WinInet"}
 
 DISPLAYS = [
     "🟥FORB1D🟥", "🚨FORB1D🚨", "⬛FORB1D⬛", "⚠️FORB1D⚠️",
@@ -48,109 +50,123 @@ def gen_username():
     return f"{random.choice(names)}{random.randint(10,9999)}"
 
 
-async def send_once(session, server, display, username, job_id):
-    url = f"{server}?username={quote(username)}&jobId={quote(job_id, safe='')}"
-    payload = json.dumps(
-        {
-            "message": MESSAGE,
-            "type": "send",
-            "jobId": job_id,
-            "recipient": "",
-            "displayName": display,
-        },
-        separators=(",", ":"),
-        ensure_ascii=False,
-    )
+def build_wall():
+    if CUSTOM_MESSAGE:
+        return CUSTOM_MESSAGE
+    unit = "🟥FORB1D"
+    return "\n".join([unit * REPEAT] * LINES)
 
-    async with session.ws_connect(
-        url,
-        headers=HEADERS,
-        timeout=8,
-        autoping=False,
-        max_msg_size=1024 * 1024,
-    ) as ws:
-        await ws.send_str(payload)
+MESSAGE      = build_wall()
+MESSAGE_FLAT = "🟥FORB1D" * 20    # single-line fallback if newlines get rejected
 
-        # Wait until we see our own message echoed back ("type":"message")
-        echo_seen = False
-        deadline = time.time() + ECHO_TIMEOUT
-        while time.time() < deadline:
-            try:
-                msg = await ws.receive(timeout=max(0.05, deadline - time.time()))
-            except asyncio.TimeoutError:
-                break
-            if msg.type == aiohttp.WSMsgType.TEXT:
-                text = msg.data
-                if '"type":"message"' in text and MESSAGE in text:
-                    echo_seen = True
-                    break
-            elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
-                break
+print(f"[*] wall message: {len(MESSAGE)} chars, {MESSAGE.count(chr(10)) + 1} lines", flush=True)
 
-        # Even if echo didn't show (other traffic flooded), give server HOLD_MS to broadcast
-        if not echo_seen:
-            await asyncio.sleep(HOLD_MS / 1000.0)
+STATS = {"sent": 0, "echoed": 0, "conn_ok": 0, "conn_fail": 0, "t0": time.time()}
 
-        await ws.close()
-        return echo_seen
+
+async def worker(session):
+    use_flat = False
+
+    while True:
+        username = gen_username()
+        job_id   = str(uuid.uuid4())
+        display  = random.choice(DISPLAYS)
+        server   = SERVER_PRIMARY if random.random() < 0.5 else SERVER_FALLBACK
+        url      = f"{server}?username={quote(username)}&jobId={quote(job_id, safe='')}"
+        msg      = MESSAGE_FLAT if use_flat else MESSAGE
+
+        echoes = 0
+
+        try:
+            async with session.ws_connect(
+                url, headers=HEADERS, timeout=8, autoping=False, max_msg_size=2 * 1024 * 1024
+            ) as ws:
+                STATS["conn_ok"] += 1
+
+                async def reader():
+                    nonlocal echoes
+                    try:
+                        async for raw in ws:
+                            if raw.type == aiohttp.WSMsgType.TEXT:
+                                d = raw.data
+                                if '"type":"message"' in d and "FORB1D" in d:
+                                    echoes += 1
+                    except Exception:
+                        pass
+
+                rtask = asyncio.create_task(reader())
+                sent = 0
+                conn_start = time.time()
+
+                while not ws.closed and (time.time() - conn_start) < CONN_LIFETIME:
+                    payload = json.dumps(
+                        {
+                            "message": msg,
+                            "type": "send",
+                            "jobId": job_id,
+                            "recipient": "",
+                            "displayName": display,
+                        },
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                    )
+                    try:
+                        await ws.send_str(payload)
+                        STATS["sent"] += 1
+                        sent += 1
+                    except Exception:
+                        break
+                    await asyncio.sleep(MSG_INTERVAL + random.uniform(0, 0.15))
+
+                rtask.cancel()
+                try: await ws.close()
+                except Exception: pass
+                STATS["echoed"] += echoes
+
+                # Auto-fallback: wall message got zero echoes → try flat
+                if not use_flat and echoes == 0 and sent >= 3:
+                    print(f"[!] {sent} sends, 0 echoes — switching to flat message", flush=True)
+                    use_flat = True
+
+                print(
+                    f"[conn] {display} sent={sent} echoes={echoes} "
+                    f"dur={time.time() - conn_start:.0f}s flat={use_flat}",
+                    flush=True,
+                )
+        except Exception as e:
+            STATS["conn_fail"] += 1
+            print(f"[conn] fail: {type(e).__name__}: {str(e)[:80]}", flush=True)
+            await asyncio.sleep(3)
+
+        await asyncio.sleep(CONN_COOLDOWN + random.uniform(0, 0.8))
+
+
+async def stats_loop():
+    while True:
+        await asyncio.sleep(10)
+        el = time.time() - STATS["t0"]
+        print(
+            f"[stats] sent={STATS['sent']} ({STATS['sent'] / el * 60:.0f}/min) "
+            f"echoed={STATS['echoed']} ({STATS['echoed'] / el * 60:.0f}/min) "
+            f"conn_ok={STATS['conn_ok']} conn_fail={STATS['conn_fail']}",
+            flush=True,
+        )
 
 
 async def main():
-    print(f"[*] message  = {MESSAGE!r}", flush=True)
-    print(f"[*] cycle    = {CYCLE_SECONDS}s (~{60/CYCLE_SECONDS:.1f} msg/min)", flush=True)
-    print(f"[*] mode     = steady 1 connection at a time (Railway-safe)", flush=True)
+    print(f"[*] MESSAGE:\n{MESSAGE}\n---", flush=True)
+    print(f"[*] msg_interval={MSG_INTERVAL}s  conn_lifetime={CONN_LIFETIME}s  cooldown={CONN_COOLDOWN}s", flush=True)
+    print(f"[*] persistent-connection mode: ~1 new conn/min, many msgs per conn", flush=True)
 
     timeout = aiohttp.ClientTimeout(total=12, connect=6, sock_connect=6, sock_read=6)
     connector = aiohttp.TCPConnector(limit=0, force_close=True)
 
-    ok = 0
-    fail = 0
-    echoed = 0
-    t0 = time.time()
-    server = SERVER_PRIMARY
-
     async with aiohttp.ClientSession(timeout=timeout, connector=connector, trust_env=False) as session:
-        n = 0
-        while True:
-            n += 1
-            username = gen_username()
-            job_id = str(uuid.uuid4())
-            display = random.choice(DISPLAYS)
-
-            cycle_start = time.time()
-            try:
-                echo = await send_once(session, server, display, username, job_id)
-                ok += 1
-                if echo:
-                    echoed += 1
-                if n % 5 == 1 or not echo:
-                    print(
-                        f"[{n}] ok={ok} fail={fail} echoed={echoed} "
-                        f"| {display} @ {username[:18]} "
-                        f"| {'✓ echoed' if echo else '⚠ no echo'}",
-                        flush=True,
-                    )
-            except Exception as e:
-                fail += 1
-                # flip to fallback server on failure
-                server = SERVER_FALLBACK if server == SERVER_PRIMARY else SERVER_PRIMARY
-                print(f"[{n}] FAIL: {type(e).__name__}: {str(e)[:80]} -> switched server", flush=True)
-                await asyncio.sleep(2.0 + random.uniform(0, 1.0))
-                continue
-
-            elapsed = time.time() - cycle_start
-            wait = max(0.0, CYCLE_SECONDS - elapsed) + random.uniform(0, 0.35)
-            await asyncio.sleep(wait)
-
-            # periodic status every ~15 messages
-            if n % 15 == 0:
-                mins = (time.time() - t0) / 60.0
-                rate = ok / mins if mins else 0
-                print(
-                    f"[status] total ok={ok} fail={fail} echoed={echoed} "
-                    f"| {rate:.1f}/min avg | rate-limit safe",
-                    flush=True,
-                )
+        stats = asyncio.create_task(stats_loop())
+        try:
+            await worker(session)
+        finally:
+            stats.cancel()
 
 
 if __name__ == "__main__":
