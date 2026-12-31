@@ -10,11 +10,12 @@ from urllib.parse import quote
 
 import aiohttp
 
-# ===== CONFIG (Railway Variables) =====
-MSG_INTERVAL   = float(os.environ.get("NP_MSG_INTERVAL", "0.2"))   # 0.2s = ~600/min across 2 conns
+# ===== CONFIG =====
+MSG_INTERVAL   = float(os.environ.get("NP_MSG_INTERVAL", "0.2"))
 CONN_LIFETIME  = float(os.environ.get("NP_CONN_LIFETIME", "55"))
 CONN_COOLDOWN  = float(os.environ.get("NP_CONN_COOLDOWN", "4.0"))
 CONNECTIONS    = int(os.environ.get("NP_CONNECTIONS", "2"))
+MAX_BYTES      = int(os.environ.get("NP_MAX_BYTES", "160"))   # safe ceiling
 CUSTOM_MESSAGE = os.environ.get("NP_MESSAGE", "")
 
 SERVERS = [
@@ -41,20 +42,16 @@ def build_block(word="FORB1D"):
             lines[i] += row[i]
     return "\n".join(lines)
 
-def build_message(max_bytes=198):
+def build_message(max_bytes=MAX_BYTES):
     if CUSTOM_MESSAGE:
         return CUSTOM_MESSAGE
-    # 5x3 block FORB1D = 5 lines * 18 chars = 90 + 4 newlines = 94 bytes
     block = build_block("FORB1D")
-    base = block + "\n"
+    result = block + "\n"
     line = "DISCORD: forbidking"
-    # add as many DISCORD lines as fit
-    result = base
     count = 0
-    while len(result) + len(line) + 1 <= max_bytes:
+    while len(result) + len(line) <= max_bytes:
         result += line + "\n"
         count += 1
-    # trim trailing newline
     result = result.rstrip("\n")
     print(f"[*] built message: {len(result)} bytes, {result.count(chr(10))+1} lines, "
           f"{count} DISCORD lines", flush=True)
@@ -69,15 +66,13 @@ DISPLAY_POOL = [
     "FORB1D_King", "forbidking_official", "forbidking_x",
     "FORB1D_EVERYWHERE", "forbidking_666",
 ]
-
 def gen_display():
     base = random.choice(DISPLAY_POOL)
-    # sometimes append random digits for extra variety
     if random.random() < 0.4:
         base += str(random.randint(1, 999))
     return base
 
-# ===== random Roblox-style usernames for WS query =====
+# ===== random Roblox-style usernames =====
 _ADJ = ["dark","real","king","xd","itz","pro","ultra","shadow","crimson","frost",
         "neon","cyber","nova","wild","iron","lazy","toxic","silent","happy","dead",
         "cool","epic","mad","big","red","gold","evil","swift","vivid","rapid"]
@@ -102,7 +97,6 @@ def gen_username():
 
 STATS = {"sent": 0, "echoed": 0, "conn_ok": 0, "conn_fail": 0, "t0": time.time()}
 
-
 async def worker(session, worker_id, server):
     while True:
         username = gen_username()
@@ -112,6 +106,7 @@ async def worker(session, worker_id, server):
 
         echoes = 0
         sent = 0
+        debug_printed = False
 
         try:
             async with session.ws_connect(
@@ -120,7 +115,7 @@ async def worker(session, worker_id, server):
                 STATS["conn_ok"] += 1
 
                 async def reader():
-                    nonlocal echoes
+                    nonlocal echoes, debug_printed
                     try:
                         async for raw in ws:
                             if raw.type == aiohttp.WSMsgType.TEXT:
@@ -128,6 +123,9 @@ async def worker(session, worker_id, server):
                                 if '"type":"message"' in d and job_id in d:
                                     echoes += 1
                                     STATS["echoed"] += 1
+                                elif echoes == 0 and not debug_printed and '"type":"message"' in d:
+                                    debug_printed = True
+                                    print(f"[w{worker_id}] DEBUG recv: {d[:160]}", flush=True)
                     except Exception:
                         pass
 
@@ -171,7 +169,6 @@ async def worker(session, worker_id, server):
 
         await asyncio.sleep(CONN_COOLDOWN)
 
-
 async def stats_loop():
     while True:
         await asyncio.sleep(5)
@@ -182,7 +179,6 @@ async def stats_loop():
             f"conn_ok={STATS['conn_ok']} conn_fail={STATS['conn_fail']}",
             flush=True,
         )
-
 
 async def main():
     print(f"[*] message ({len(MESSAGE)} bytes):\n{MESSAGE}\n---", flush=True)
@@ -199,7 +195,6 @@ async def main():
             await asyncio.gather(*tasks)
         finally:
             stats.cancel()
-
 
 if __name__ == "__main__":
     try:
