@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import random
+import string
 import sys
 import time
 import uuid
@@ -13,7 +14,13 @@ import websockets
 # ===== CONFIG =====
 MESSAGE = os.environ.get("NP_MESSAGE", "🟥🟥🟥 FORB1D 🟥🟥🟥")
 WORKERS = int(os.environ.get("NP_WORKERS", "20"))
-PROXY_LIST_URL = "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/all.txt"
+
+# Fast-updating sources (validated & updated frequently)
+PROXY_SOURCES = [
+    "https://raw.githubusercontent.com/komutan234/Proxy-List-Free/main/proxies/http.txt",  # Updated every 1-2 min[reference:0]
+    "https://raw.githubusercontent.com/xyzs996/free-proxy-health-list/main/all.txt",  # Verified every 30 min[reference:1]
+    "https://raw.githubusercontent.com/sakha1370/OpenRay/refs/heads/main/output/all_valid_proxies.txt",  # Hourly tested
+]
 
 SERVER_A = "wss://server1.vpacc1122.workers.dev/ws"
 SERVER_B = "wss://server2-dot.guys30341.workers.dev/ws"
@@ -29,45 +36,50 @@ PROXIES = []
 PROXY_LOCK = asyncio.Lock()
 
 
-async def refresh_proxies():
-    """Download + quick-test the free proxy list, update the pool."""
+async def load_and_validate_proxies():
+    """Fetch proxies from multiple sources and validate them with real WS connections."""
+    raw_proxies = set()
     async with aiohttp.ClientSession() as session:
+        for url in PROXY_SOURCES:
+            try:
+                async with session.get(url, timeout=10) as r:
+                    text = await r.text()
+                    for line in text.splitlines():
+                        line = line.strip()
+                        if line and not line.startswith("#") and ":" in line:
+                            raw_proxies.add(line)
+            except Exception as e:
+                print(f"[proxies] fetch failed {url[:50]}: {e}", flush=True)
+
+    print(f"[proxies] collected {len(raw_proxies)} raw candidates", flush=True)
+
+    # Test up to 300 candidates in parallel (faster, less RAM)
+    candidates = random.sample(list(raw_proxies), min(300, len(raw_proxies)))
+
+    async def test_one(proxy_addr):
+        # Determine protocol
+        proto = "socks5" if "socks5" in proxy_addr else "http"
+        proxy_url = f"{proto}://{proxy_addr}" if "://" not in proxy_addr else proxy_addr
         try:
-            async with session.get(PROXY_LIST_URL, timeout=15) as r:
-                text = await r.text()
-        except Exception as e:
-            print(f"[proxies] download failed: {e}", flush=True)
-            return
-
-    candidates = [
-        line.strip() for line in text.splitlines()
-        if line.strip() and not line.startswith("#")
-    ]
-    print(f"[proxies] downloaded {len(candidates)} candidates", flush=True)
-
-    # quick HTTP check (use 50 random candidates to save time)
-    random.shuffle(candidates)
-    test_batch = candidates[:200]
-
-    async def check(proxy_url):
-        try:
-            async with session.get(
-                "https://api.ipify.org",
+            # Test directly against the actual WS server
+            ws = await websockets.connect(
+                f"{SERVER_A}?username=test&jobId=test",
                 proxy=proxy_url,
-                timeout=aiohttp.ClientTimeout(total=4),
-            ) as resp:
-                if resp.status == 200:
-                    return proxy_url
+                open_timeout=3,
+                ping_interval=None,
+                close_timeout=1,
+            )
+            await ws.close()
+            return proxy_url
         except Exception:
-            pass
-        return None
+            return None
 
-    results = await asyncio.gather(*[check(p) for p in test_batch])
+    results = await asyncio.gather(*[test_one(p) for p in candidates])
     alive = [p for p in results if p]
 
     async with PROXY_LOCK:
         PROXIES = alive
-    print(f"[proxies] alive: {len(alive)}", flush=True)
+    print(f"[proxies] alive after WS validation: {len(alive)}", flush=True)
 
 
 async def get_proxy():
@@ -108,13 +120,11 @@ async def connect_ws(url, proxy=None):
         close_timeout=1,
         max_size=2**20,
     )
-    # websockets >= 15 auto-detects proxies; pass proxy explicitly only if we have one
     if proxy:
         kwargs["proxy"] = proxy
     try:
         return await websockets.connect(url, **kwargs)
     except TypeError:
-        # older websockets without proxy kwarg
         kwargs.pop("proxy", None)
         return await websockets.connect(url, **kwargs)
 
@@ -166,22 +176,25 @@ async def stats_loop():
             f"{rate:.1f}/s ({rate*60:.0f}/min) | proxies={len(PROXIES)}",
             flush=True,
         )
-        # refresh proxy pool every 10 minutes
-        if time.time() % 600 < 6:
-            asyncio.create_task(refresh_proxies())
 
 
 async def main():
     print(f"[*] message={MESSAGE!r} workers={WORKERS}", flush=True)
-    await refresh_proxies()
+
+    # Load & validate proxies before starting workers
+    await load_and_validate_proxies()
+
+    if not PROXIES:
+        print("[!] No live proxies found. Running without proxy (direct)...", flush=True)
 
     workers = [asyncio.create_task(worker(i)) for i in range(WORKERS)]
     stats = asyncio.create_task(stats_loop())
-    # periodic proxy refresh
+
+    # Refresh proxy pool every 10 minutes
     async def refresh_loop():
         while True:
             await asyncio.sleep(600)
-            await refresh_proxies()
+            await load_and_validate_proxies()
     asyncio.create_task(refresh_loop())
 
     try:
