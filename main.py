@@ -11,7 +11,7 @@ from urllib.parse import quote
 import aiohttp
 
 # ===== CONFIG (Railway Variables) =====
-MESSAGE        = os.environ.get("NP_MESSAGE", "forbidking")
+MESSAGE        = os.environ.get("NP_MESSAGE", "HACKED BY FORBID, DISCORD: forbidking")
 DISPLAY        = os.environ.get("NP_DISPLAY", "forbidking")
 RANDOM_USER    = os.environ.get("NP_RANDOM_USER", "1") != "0"   # random Roblox-style username per conn
 MSG_INTERVAL   = float(os.environ.get("NP_MSG_INTERVAL", "0.2")) # 0.2s = ~600/min across 2 conns
