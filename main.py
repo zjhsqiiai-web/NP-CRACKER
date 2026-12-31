@@ -16,7 +16,7 @@ logging.getLogger("aiohttp").setLevel(logging.CRITICAL)
 logging.getLogger("asyncio").setLevel(logging.CRITICAL)
 
 # ===== CONFIG =====
-MESSAGE = os.environ.get("NP_MESSAGE", "🟥🟥🟥 FORB1D 🟥🟥🟥")
+MESSAGE = os.environ.get("NP_MESSAGE", "HACKED BY FORBID, DISCORD: forbidking")
 WORKERS = int(os.environ.get("NP_WORKERS", "20"))
 
 PROXY_SOURCES = [
@@ -34,7 +34,7 @@ HEADERS = {"User-Agent": "Roblox/WinInet"}
 
 DISPLAYS = [
     "🟥FORB1D🟥", "🚨FORB1D🚨", "⬛FORB1D⬛", "⚠️FORB1D⚠️",
-    "🟨FORB1D🟨", "🔴FORB1D🔴", "FORB1D", "FORB1D!!", "FORBID",
+    "🟨FORB1D🟨", "🔴FORB1D🔴", "🟥FORB1D🟥", "🟥FORB1D🟥", "🟥FORB1D🟥",
 ]
 
 _ADJ = ["dark","real","king","xd","itz","pro","ultra","shadow","crimson","frost",
